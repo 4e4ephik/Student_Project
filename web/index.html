@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>TradeEscrow</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+body{font:15px system-ui,sans-serif;max-width:880px;margin:24px auto;padding:0 16px;color:#111827;background:#f3f4f6}
+section{background:#fff;border-radius:12px;padding:16px 20px;margin-bottom:14px}
+h1{font-size:22px}h2{font-size:16px;margin:0 0 10px}
+input{padding:7px;border:1px solid #d1d5db;border-radius:8px;margin:3px;width:250px}
+button{padding:8px 14px;border:0;border-radius:8px;background:#1d4ed8;color:#fff;margin:3px;cursor:pointer}
+pre{white-space:pre-wrap;word-break:break-all;margin:6px 0}
+</style></head><body>
+<h1>Экспортно-импортные расчеты: эскроу-сделки</h1>
+<section><button id="connect">Подключить кошелек</button> <span id="who"></span><br>
+<input id="esc" placeholder="Адрес TradeEscrow"><input id="tok" placeholder="Адрес токена"></section>
+<section><h2>1. Пакет отгрузочных документов</h2>
+<input type="file" id="files" multiple><pre id="hash">Хеш еще не вычислен</pre></section>
+<section><h2>2. Новая сделка (импортер)</h2>
+<input id="seller" placeholder="Экспортер"><input id="carrier" placeholder="Перевозчик">
+<input id="arbiter" placeholder="Арбитр"><input id="amount" placeholder="Сумма, mUSD">
+<input id="days" value="30" placeholder="Срок отгрузки, дней">
+<button id="create">Создать</button></section>
+<section><h2>3. Действия по сделке</h2>
+<input id="id" placeholder="Номер сделки"><input id="share" placeholder="Доля экспортера, % (арбитр)"><br>
+<button data-a="show">Показать</button><button data-a="fund">Оплатить</button>
+<button data-a="submitDocs">Отправить документы</button><button data-a="confirmShipment">Подтвердить отгрузку</button>
+<button data-a="accept">Принять товар</button><button data-a="dispute">Открыть спор</button>
+<button data-a="resolve">Решить спор</button><button data-a="claimAfterInspection">Забрать по сроку</button>
+<button data-a="refundExpired">Вернуть по просрочке</button>
+<button data-a="cancel">Отменить</button><button data-a="closeStaleDispute">Закрыть зависший спор</button>
+<pre id="deal"></pre></section>
+<section><h2>Журнал</h2><pre id="log"></pre></section>
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.4/dist/ethers.umd.min.js"></script>
+<script>
+const ABI = [
+ "function createDeal(address,address,address,address,uint256,uint64,uint32,bytes32) returns (uint256)",
+ "function deals(uint256) view returns (address buyer,address seller,address carrier,address arbiter,address token,uint256 amount,uint64 shipDeadline,uint32 inspectPeriod,uint64 actionDeadline,uint8 state,bytes32 contractHash,bytes32 docsHash)",
+ "function dealCount() view returns (uint256)", "function fund(uint256)",
+ "function submitDocs(uint256,bytes32)", "function confirmShipment(uint256,bytes32)",
+ "function accept(uint256)", "function dispute(uint256,bytes32)", "function resolve(uint256,uint16)",
+ "function claimAfterInspection(uint256)", "function refundExpired(uint256)",
+ "function cancel(uint256)", "function closeStaleDispute(uint256)"];
+const TOKEN = ["function approve(address,uint256) returns (bool)"];
+const STATES = ["нет","создана","оплачена","документы поданы","отгружено","спор","завершена","отменена"];
+const $ = id => document.getElementById(id);
+let signer, docsHash;
+const log = m => $('log').textContent = m + "\n" + $('log').textContent;
+const escrow = () => new ethers.Contract($('esc').value, ABI, signer);
+const send = async (name, p) => { const r = await (await p).wait(); log(`${name}: блок ${r.blockNumber}, газ ${r.gasUsed}`); };
+
+async function connect() {
+  if (!window.ethereum) return log('Кошелек не найден: установите MetaMask');
+  signer = await new ethers.BrowserProvider(window.ethereum).getSigner();
+  $('who').textContent = signer.address;
+}
+// Файлы не покидают браузер: в блокчейн попадает только общий хеш
+async function hashFiles() {
+  const list = [];
+  for (const f of $('files').files) list.push(ethers.keccak256(new Uint8Array(await f.arrayBuffer())));
+  list.sort();                       // результат не зависит от порядка выбора
+  docsHash = ethers.keccak256(ethers.concat(list));
+  $('hash').textContent = `Файлов: ${list.length}\nОбщий хеш: ${docsHash}`;
+}
+async function show() {
+  const d = await escrow().deals($('id').value);
+  $('deal').textContent = `Состояние: ${STATES[Number(d.state)]}\nСумма: ${ethers.formatUnits(d.amount, 6)} mUSD
+Импортер: ${d.buyer}\nЭкспортер: ${d.seller}\nХеш документов: ${d.docsHash}`;
+  return d;
+}
+async function act(a) {
+  const e = escrow(), id = $('id').value;
+  if (a === 'show') return show();
+  if (a === 'fund') {
+    const d = await e.deals(id);
+    await send('approve', new ethers.Contract($('tok').value, TOKEN, signer).approve(e.target, d.amount));
+    await send(a, e.fund(id));
+  } else if (a === 'submitDocs' || a === 'confirmShipment') {
+    if (!docsHash) throw new Error('сначала выберите файлы документов');
+    await send(a, e[a](id, docsHash));
+  } else if (a === 'dispute') await send(a, e.dispute(id, docsHash || ethers.id('claim')));
+  else if (a === 'resolve') await send(a, e.resolve(id, Math.round(Number($('share').value) * 100)));
+  else await send(a, e[a](id));
+  await show();
+}
+async function create() {
+  const e = escrow();
+  const now = Math.floor(Date.now() / 1000);
+  await send('createDeal', e.createDeal($('seller').value, $('carrier').value, $('arbiter').value,
+    $('tok').value, ethers.parseUnits($('amount').value, 6), now + Number($('days').value) * 86400,
+    7 * 86400, docsHash || ethers.id('contract')));
+  $('id').value = await e.dealCount();
+  await show();
+}
+const safe = fn => async () => { try { await fn(); } catch (err) { log('Ошибка: ' + (err.shortMessage || err.message)); } };
+$('connect').onclick = safe(connect);
+$('files').onchange = safe(hashFiles);
+$('create').onclick = safe(create);
+document.querySelectorAll('[data-a]').forEach(b => b.onclick = safe(() => act(b.dataset.a)));
+if (window.ethereum?.on) window.ethereum.on('accountsChanged', safe(connect));
+</script></body></html>
